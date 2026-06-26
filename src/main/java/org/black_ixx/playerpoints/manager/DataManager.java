@@ -41,6 +41,7 @@ import org.black_ixx.playerpoints.config.SettingKey;
 import org.black_ixx.playerpoints.database.migrations._1_Create_Tables;
 import org.black_ixx.playerpoints.database.migrations._2_Add_Table_Username_Cache;
 import org.black_ixx.playerpoints.database.migrations._3_Add_Table_Transaction_Log;
+import org.black_ixx.playerpoints.database.migrations._4_Store_Points_By_Player_Name;
 import org.black_ixx.playerpoints.listeners.PointsMessageListener;
 import org.black_ixx.playerpoints.models.PendingTransaction;
 import org.black_ixx.playerpoints.models.SortedPlayer;
@@ -145,14 +146,12 @@ public class DataManager extends AbstractDataManager implements Listener {
         // Push any points changes to the database
         Map<UUID, Deque<PendingTransaction>> processingPendingTransactions;
         synchronized (this.pendingTransactions) {
-            if (this.pendingTransactions.isEmpty())
-                return;
-
             processingPendingTransactions = new HashMap<>(this.pendingTransactions);
             this.pendingTransactions.clear();
         }
 
-        this.updatePoints(processingPendingTransactions);
+        if (!processingPendingTransactions.isEmpty())
+            this.updatePoints(processingPendingTransactions);
 
         if (!this.pendingUsernameUpdates.isEmpty()) {
             this.updateCachedUsernames(this.pendingUsernameUpdates);
@@ -259,10 +258,13 @@ public class DataManager extends AbstractDataManager implements Listener {
     private int getPoints(UUID playerId) {
         AtomicInteger value = new AtomicInteger();
         AtomicBoolean generate = new AtomicBoolean(false);
+        String playerName = this.resolvePlayerName(playerId);
         this.databaseConnector.connect(connection -> {
-            String query = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?";
+            this.syncPointAccountName(connection, playerId, playerName);
+
+            String query = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getPlayerNameColumnName() + " = ?";
             try (PreparedStatement statement = connection.prepareStatement(query)) {
-                statement.setString(1, playerId.toString());
+                statement.setString(1, playerName);
                 ResultSet result = statement.executeQuery();
                 if (result.next()) {
                     value.set(result.getInt(1));
@@ -321,39 +323,49 @@ public class DataManager extends AbstractDataManager implements Listener {
     }
 
     private void updatePoints(Map<UUID, Deque<PendingTransaction>> transactionsMap) {
+        Map<UUID, String> playerNames = new HashMap<>();
+        for (UUID uuid : transactionsMap.keySet())
+            playerNames.put(uuid, this.resolvePlayerName(uuid));
+
         this.databaseConnector.connect(connection -> {
-            String offsetQuery = "INSERT INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) VALUES (?, ?) ";
+            for (Map.Entry<UUID, String> entry : playerNames.entrySet())
+                this.updatePointAccountUUID(connection, entry.getKey(), entry.getValue());
+
+            String offsetQuery = "INSERT INTO " + this.getPointsTableName() + " (" + this.getPlayerNameColumnName() + ", " + this.getUuidColumnName() + ", points) VALUES (?, ?, ?) ";
             String setQuery = offsetQuery;
-            String getQuery = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?";
+            String getQuery = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getPlayerNameColumnName() + " = ?";
             boolean mysql = false;
             if (this.databaseConnector instanceof SQLiteConnector) {
                 if (this.isModernSqlite) {
-                    offsetQuery += "ON CONFLICT(" + this.getUuidColumnName() + ") DO UPDATE SET points = MAX(0, points + ?)";
-                    setQuery += "ON CONFLICT(" + this.getUuidColumnName() + ") DO UPDATE SET points = ?";
+                    offsetQuery += "ON CONFLICT(" + this.getPlayerNameColumnName() + ") DO UPDATE SET " + this.getUuidColumnName() + " = ?, points = MAX(0, points + ?)";
+                    setQuery += "ON CONFLICT(" + this.getPlayerNameColumnName() + ") DO UPDATE SET " + this.getUuidColumnName() + " = ?, points = ?";
                 } else {
-                    offsetQuery = "INSERT OR REPLACE INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) " +
-                            "VALUES (?, COALESCE((SELECT MAX(0, points + ?) FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?), ?))";
-                    setQuery = "INSERT OR REPLACE INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) VALUES (?, ?)";
+                    offsetQuery = "INSERT OR REPLACE INTO " + this.getPointsTableName() + " (" + this.getPlayerNameColumnName() + ", " + this.getUuidColumnName() + ", points) " +
+                            "VALUES (?, ?, COALESCE((SELECT MAX(0, points + ?) FROM " + this.getPointsTableName() + " WHERE " + this.getPlayerNameColumnName() + " = ?), ?))";
+                    setQuery = "INSERT OR REPLACE INTO " + this.getPointsTableName() + " (" + this.getPlayerNameColumnName() + ", " + this.getUuidColumnName() + ", points) VALUES (?, ?, ?)";
                 }
             } else {
-                offsetQuery += "ON DUPLICATE KEY UPDATE points = GREATEST(0, points + ?)";
-                setQuery += "ON DUPLICATE KEY UPDATE points = ?";
+                offsetQuery += "ON DUPLICATE KEY UPDATE " + this.getUuidColumnName() + " = ?, points = GREATEST(0, points + ?)";
+                setQuery += "ON DUPLICATE KEY UPDATE " + this.getUuidColumnName() + " = ?, points = ?";
                 mysql = true;
             }
 
             for (Map.Entry<UUID, Deque<PendingTransaction>> entry : transactionsMap.entrySet()) {
                 UUID uuid = entry.getKey();
+                String playerName = playerNames.get(uuid);
                 for (PendingTransaction transaction : entry.getValue()) {
                     switch (transaction.getUpdateType()) {
                         case OFFSET:
                             try (PreparedStatement statement = connection.prepareStatement(offsetQuery)) {
-                                statement.setString(1, uuid.toString());
-                                statement.setInt(2, transaction.getAmount());
+                                statement.setString(1, playerName);
+                                statement.setString(2, uuid.toString());
+                                statement.setInt(3, transaction.getAmount());
                                 if (mysql || this.isModernSqlite) {
-                                    statement.setInt(3, transaction.getAmount());
+                                    statement.setString(4, uuid.toString());
+                                    statement.setInt(5, transaction.getAmount());
                                 } else {
-                                    statement.setString(3, uuid.toString());
-                                    statement.setInt(4, transaction.getAmount());
+                                    statement.setString(4, playerName);
+                                    statement.setInt(5, transaction.getAmount());
                                 }
                                 statement.executeUpdate();
                             }
@@ -361,10 +373,12 @@ public class DataManager extends AbstractDataManager implements Listener {
 
                         case SET:
                             try (PreparedStatement statement = connection.prepareStatement(setQuery)) {
-                                statement.setString(1, uuid.toString());
-                                statement.setInt(2, transaction.getAmount());
+                                statement.setString(1, playerName);
+                                statement.setString(2, uuid.toString());
+                                statement.setInt(3, transaction.getAmount());
                                 if (mysql || this.isModernSqlite) {
-                                    statement.setInt(3, transaction.getAmount());
+                                    statement.setString(4, uuid.toString());
+                                    statement.setInt(5, transaction.getAmount());
                                 }
                                 statement.executeUpdate();
                             }
@@ -378,7 +392,7 @@ public class DataManager extends AbstractDataManager implements Listener {
                 }
 
                 try (PreparedStatement statement = connection.prepareStatement(getQuery)) {
-                    statement.setString(1, uuid.toString());
+                    statement.setString(1, playerName);
                     ResultSet result = statement.executeQuery();
                     if (result.next()) {
                         this.pointsCache.put(uuid, result.getInt(1));
@@ -446,14 +460,13 @@ public class DataManager extends AbstractDataManager implements Listener {
     public List<SortedPlayer> getTopSortedPoints(Integer limit, Integer offset) {
         List<SortedPlayer> players = new ArrayList<>();
         this.databaseConnector.connect(connection -> {
-            String query = "SELECT t." + this.getUuidColumnName() + ", username, points FROM " + this.getPointsTableName() + " t " +
-                           "LEFT JOIN " + this.getTablePrefix() + "username_cache c ON t." + this.getUuidColumnName() + " = c.uuid " +
+            String query = "SELECT t." + this.getUuidColumnName() + ", t." + this.getPlayerNameColumnName() + ", points FROM " + this.getPointsTableName() + " t " +
                            "ORDER BY points DESC" + (limit != null ? " LIMIT " + limit : "") + (limit != null && offset != null ? " OFFSET " + offset : "");
             try (Statement statement = connection.createStatement()) {
                 ResultSet result = statement.executeQuery(query);
                 while (result.next()) {
-                    UUID uuid = UUID.fromString(result.getString(1));
                     String username = result.getString(2);
+                    UUID uuid = this.parseAccountUUID(result.getString(1), username);
                     int pointsValue = this.getEffectivePoints(uuid, result.getInt(3));
 
                     if (username != null) {
@@ -492,16 +505,21 @@ public class DataManager extends AbstractDataManager implements Listener {
         if (Bukkit.getOnlinePlayers().isEmpty())
             return players;
 
-        String uuidList = Bukkit.getOnlinePlayers().stream().map(Player::getUniqueId).map(x -> "'" + x + "'").collect(Collectors.joining(", "));
+        Map<String, UUID> onlinePlayerNames = Bukkit.getOnlinePlayers().stream()
+                .collect(Collectors.toMap(Player::getName, Player::getUniqueId, (first, second) -> first));
+        String playerNameList = onlinePlayerNames.keySet().stream().map(x -> "'" + x.replace("'", "''") + "'").collect(Collectors.joining(", "));
         this.databaseConnector.connect(connection -> {
             String tableName = this.getPointsTableName();
-            String query = "SELECT t." + this.getUuidColumnName() + ", (SELECT COUNT(*) FROM " + tableName + " x WHERE x.points >= t.points) AS position " +
+            String query = "SELECT t." + this.getPlayerNameColumnName() + ", (SELECT COUNT(*) FROM " + tableName + " x WHERE x.points >= t.points) AS position " +
                            "FROM " + tableName + " t " +
-                           "WHERE t." + this.getUuidColumnName() + " IN (" + uuidList + ")";
+                           "WHERE t." + this.getPlayerNameColumnName() + " IN (" + playerNameList + ")";
             try (Statement statement = connection.createStatement()) {
                 ResultSet result = statement.executeQuery(query);
                 while (result.next()) {
-                    UUID uuid = UUID.fromString(result.getString(1));
+                    UUID uuid = onlinePlayerNames.get(result.getString(1));
+                    if (uuid == null)
+                        continue;
+
                     players.put(uuid, result.getLong(2));
                 }
             }
@@ -529,9 +547,9 @@ public class DataManager extends AbstractDataManager implements Listener {
         String username = this.lookupCachedUsername(accountID);
 
         this.databaseConnector.connect(connection -> {
-            String usernameDeleteQuery = "DELETE FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?";
+            String usernameDeleteQuery = "DELETE FROM " + this.getPointsTableName() + " WHERE " + this.getPlayerNameColumnName() + " = ?";
             try (PreparedStatement statement = connection.prepareStatement(usernameDeleteQuery)) {
-                statement.setString(1, accountID.toString());
+                statement.setString(1, username);
                 statement.executeUpdate();
             }
             String pointsDeleteQuery = "DELETE FROM " + this.getTablePrefix() + "username_cache WHERE uuid = ?";
@@ -547,6 +565,13 @@ public class DataManager extends AbstractDataManager implements Listener {
     public void importData(Map<UUID, Integer> data, Map<UUID, String> cachedUsernames) {
         this.pointsCache.invalidateAll();
         this.pendingTransactions.clear();
+        Map<String, Integer> pointsByPlayerName = new HashMap<>();
+        Map<String, UUID> uuidByPlayerName = new HashMap<>();
+        for (Map.Entry<UUID, Integer> entry : data.entrySet()) {
+            String playerName = this.resolvePlayerName(entry.getKey(), cachedUsernames);
+            pointsByPlayerName.merge(playerName, entry.getValue(), Integer::sum);
+            uuidByPlayerName.putIfAbsent(playerName, entry.getKey());
+        }
 
         this.databaseConnector.connect(connection -> {
             String purgeQuery = "DELETE FROM " + this.getPointsTableName();
@@ -554,11 +579,12 @@ public class DataManager extends AbstractDataManager implements Listener {
                 statement.executeUpdate(purgeQuery);
             }
 
-            String batchInsert = "INSERT INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) VALUES (?, ?)";
+            String batchInsert = "INSERT INTO " + this.getPointsTableName() + " (" + this.getPlayerNameColumnName() + ", " + this.getUuidColumnName() + ", points) VALUES (?, ?, ?)";
             try (PreparedStatement statement = connection.prepareStatement(batchInsert)) {
-                for (Map.Entry<UUID, Integer> entry : data.entrySet()) {
-                    statement.setString(1, entry.getKey().toString());
-                    statement.setInt(2, entry.getValue());
+                for (Map.Entry<String, Integer> entry : pointsByPlayerName.entrySet()) {
+                    statement.setString(1, entry.getKey());
+                    statement.setString(2, uuidByPlayerName.get(entry.getKey()).toString());
+                    statement.setInt(3, entry.getValue());
                     statement.addBatch();
                 }
                 statement.executeBatch();
@@ -588,19 +614,31 @@ public class DataManager extends AbstractDataManager implements Listener {
                 }
 
                 boolean isSqlite = this.databaseConnector instanceof SQLiteConnector;
+                Map<String, Integer> pointsByPlayerName = new HashMap<>();
+                Map<String, UUID> uuidByPlayerName = new HashMap<>();
+                for (Map.Entry<UUID, Integer> entry : points.entrySet()) {
+                    String playerName = this.resolvePlayerName(entry.getKey());
+                    pointsByPlayerName.merge(playerName, entry.getValue(), Integer::sum);
+                    uuidByPlayerName.putIfAbsent(playerName, entry.getKey());
+                }
+
                 String insertQuery;
                 if (isSqlite) {
-                    insertQuery = "REPLACE INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) VALUES (?, ?)";
+                    insertQuery = "REPLACE INTO " + this.getPointsTableName() + " (" + this.getPlayerNameColumnName() + ", " + this.getUuidColumnName() + ", points) VALUES (?, ?, ?)";
                 } else {
-                    insertQuery = "INSERT INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) VALUES (?, ?) ON DUPLICATE KEY UPDATE points = ?";
+                    insertQuery = "INSERT INTO " + this.getPointsTableName() + " (" + this.getPlayerNameColumnName() + ", " + this.getUuidColumnName() + ", points) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE " + this.getUuidColumnName() + " = ?, points = ?";
                 }
 
                 try (PreparedStatement statement = connection.prepareStatement(insertQuery)) {
-                    for (Map.Entry<UUID, Integer> entry : points.entrySet()) {
-                        statement.setString(1, entry.getKey().toString());
-                        statement.setInt(2, entry.getValue());
-                        if (!isSqlite)
-                            statement.setInt(3, entry.getValue());
+                    for (Map.Entry<String, Integer> entry : pointsByPlayerName.entrySet()) {
+                        UUID uuid = uuidByPlayerName.get(entry.getKey());
+                        statement.setString(1, entry.getKey());
+                        statement.setString(2, uuid.toString());
+                        statement.setInt(3, entry.getValue());
+                        if (!isSqlite) {
+                            statement.setString(4, uuid.toString());
+                            statement.setInt(5, entry.getValue());
+                        }
                         statement.addBatch();
                     }
                     statement.executeBatch();
@@ -635,6 +673,9 @@ public class DataManager extends AbstractDataManager implements Listener {
                 }
                 statement.executeBatch();
             }
+
+            for (Map.Entry<UUID, String> entry : cachedUsernames.entrySet())
+                this.updatePointAccountUUID(connection, entry.getKey(), entry.getValue());
         });
     }
 
@@ -667,6 +708,16 @@ public class DataManager extends AbstractDataManager implements Listener {
                 ResultSet result = statement.executeQuery();
                 if (result.next())
                     value.set(UUID.fromString(result.getString(1)));
+            }
+
+            if (value.get() == null) {
+                String pointsQuery = "SELECT " + this.getUuidColumnName() + " FROM " + this.getPointsTableName() + " WHERE LOWER(" + this.getPlayerNameColumnName() + ") = LOWER(?)";
+                try (PreparedStatement statement = connection.prepareStatement(pointsQuery)) {
+                    statement.setString(1, username);
+                    ResultSet result = statement.executeQuery();
+                    if (result.next())
+                        value.set(UUID.fromString(result.getString(1)));
+                }
             }
         });
 
@@ -708,12 +759,71 @@ public class DataManager extends AbstractDataManager implements Listener {
         }
     }
 
+    private String getPlayerNameColumnName() {
+        if (org.black_ixx.playerpoints.config.SettingKey.LEGACY_DATABASE_MODE.get()) {
+            return "playername";
+        } else {
+            return "player_name";
+        }
+    }
+
+    private String resolvePlayerName(UUID playerId) {
+        return this.resolvePlayerName(playerId, Collections.emptyMap());
+    }
+
+    private String resolvePlayerName(UUID playerId, Map<UUID, String> preferredNames) {
+        String name = preferredNames.get(playerId);
+        if (name != null && !name.trim().isEmpty())
+            return name;
+
+        name = this.pendingUsernameUpdates.get(playerId);
+        if (name != null && !name.trim().isEmpty())
+            return name;
+
+        Player player = Bukkit.getPlayer(playerId);
+        if (player != null)
+            return player.getName();
+
+        name = this.lookupCachedUsername(playerId);
+        if (name != null && !name.equals("Unknown") && !name.trim().isEmpty())
+            return name;
+
+        return playerId.toString();
+    }
+
+    private UUID parseAccountUUID(String uuid, String playerName) {
+        if (uuid != null) {
+            try {
+                return UUID.fromString(uuid);
+            } catch (IllegalArgumentException ignored) { }
+        }
+
+        return UUID.nameUUIDFromBytes(("PlayerPoints:" + playerName).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void syncPointAccountName(Connection connection, UUID uuid, String playerName) throws SQLException {
+        this.updatePointAccountUUID(connection, uuid, playerName);
+    }
+
+    private void updatePointAccountUUID(Connection connection, UUID uuid, String playerName) throws SQLException {
+        if (org.black_ixx.playerpoints.config.SettingKey.LEGACY_DATABASE_MODE.get())
+            return;
+
+        String updateQuery = "UPDATE " + this.getPointsTableName() + " SET " + this.getUuidColumnName() + " = ? WHERE " + this.getPlayerNameColumnName() + " = ?";
+        try (PreparedStatement statement = connection.prepareStatement(updateQuery)) {
+            statement.setString(1, uuid.toString());
+            statement.setString(2, playerName);
+            statement.executeUpdate();
+        }
+    }
+
     @Override
     public List<Supplier<? extends DataMigration>> getDataMigrations() {
         return Arrays.asList(
                 _1_Create_Tables::new,
                 _2_Add_Table_Username_Cache::new,
-                _3_Add_Table_Transaction_Log::new
+                _3_Add_Table_Transaction_Log::new,
+                _4_Store_Points_By_Player_Name::new
         );
     }
 
