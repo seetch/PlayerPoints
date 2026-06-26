@@ -34,6 +34,7 @@ public final class PointsUtils {
     private static NumberFormat formatter = NumberFormat.getInstance();
     private static String decimal;
     private static final NavigableMap<Long, String> SUFFIXES = new TreeMap<>();
+    private static final Pattern PLAYER_NAME_PATTERN = Pattern.compile("^[A-Za-z0-9_]{3,16}$");
     private static final UUID CONSOLE_UUID = UUID.fromString("00000000-0000-0000-0000-000000000000");
 
     /**
@@ -137,6 +138,36 @@ public final class PointsUtils {
             }
 
             plugin.getScheduler().runTask(() -> callback.accept(null));
+        });
+    }
+
+    /**
+     * Gets or creates a PlayerPoints account for a player name.
+     *
+     * @param name The name of the player
+     * @param callback A callback to run with a tuple of the player's UUID and name, or null if the name is invalid
+     */
+    @SuppressWarnings("deprecation")
+    public static void getOrCreatePlayerByName(String name, Consumer<Tuple<UUID, String>> callback) {
+        getPlayerByName(name, player -> {
+            if (player != null) {
+                callback.accept(player);
+                return;
+            }
+
+            if (name.startsWith("*") || !PLAYER_NAME_PATTERN.matcher(name).matches()) {
+                callback.accept(null);
+                return;
+            }
+
+            PlayerPoints plugin = PlayerPoints.getInstance();
+            plugin.getScheduler().runTaskAsync(() -> {
+                OfflinePlayer offlinePlayer = Bukkit.getOfflinePlayer(name);
+                String playerName = offlinePlayer.getName() != null ? offlinePlayer.getName() : name;
+                UUID uuid = plugin.getManager(DataManager.class).createPlayerAccount(playerName);
+                Tuple<UUID, String> tuple = new Tuple<>(uuid, playerName);
+                plugin.getScheduler().runTask(() -> callback.accept(tuple));
+            });
         });
     }
 

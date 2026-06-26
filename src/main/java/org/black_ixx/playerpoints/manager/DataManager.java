@@ -42,6 +42,7 @@ import org.black_ixx.playerpoints.database.migrations._1_Create_Tables;
 import org.black_ixx.playerpoints.database.migrations._2_Add_Table_Username_Cache;
 import org.black_ixx.playerpoints.database.migrations._3_Add_Table_Transaction_Log;
 import org.black_ixx.playerpoints.database.migrations._4_Store_Points_By_Player_Name;
+import org.black_ixx.playerpoints.database.migrations._5_Store_Transaction_Log_By_Player_Name;
 import org.black_ixx.playerpoints.listeners.PointsMessageListener;
 import org.black_ixx.playerpoints.models.PendingTransaction;
 import org.black_ixx.playerpoints.models.SortedPlayer;
@@ -56,6 +57,8 @@ import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 
 public class DataManager extends AbstractDataManager implements Listener {
+
+    private static final UUID CONSOLE_UUID = UUID.fromString("00000000-0000-0000-0000-000000000000");
 
     private ScheduledTask updateTask;
     private ScheduledTask accountUpdateTask;
@@ -327,6 +330,15 @@ public class DataManager extends AbstractDataManager implements Listener {
         for (UUID uuid : transactionsMap.keySet())
             playerNames.put(uuid, this.resolvePlayerName(uuid));
 
+        Map<UUID, String> transactionLogNames = new HashMap<>(playerNames);
+        for (Deque<PendingTransaction> transactions : transactionsMap.values()) {
+            for (PendingTransaction transaction : transactions) {
+                UUID source = transaction.getSource();
+                if (source != null && !transactionLogNames.containsKey(source))
+                    transactionLogNames.put(source, this.resolveTransactionLogName(source));
+            }
+        }
+
         this.databaseConnector.connect(connection -> {
             for (Map.Entry<UUID, String> entry : playerNames.entrySet())
                 this.updatePointAccountUUID(connection, entry.getKey(), entry.getValue());
@@ -388,7 +400,7 @@ public class DataManager extends AbstractDataManager implements Listener {
                             throw new IllegalStateException("Invalid transaction type");
                     }
 
-                    this.logTransaction(connection, uuid, transaction);
+                    this.logTransaction(connection, playerName, transactionLogNames.get(transaction.getSource()), transaction);
                 }
 
                 try (PreparedStatement statement = connection.prepareStatement(getQuery)) {
@@ -540,6 +552,17 @@ public class DataManager extends AbstractDataManager implements Listener {
         return uuid;
     }
 
+    public UUID createPlayerAccount(String playerName) {
+        UUID existing = this.lookupCachedUUID(playerName);
+        if (existing != null)
+            return existing;
+
+        UUID uuid = this.createAccountUUID(playerName);
+        this.updateCachedUsernames(Collections.singletonMap(uuid, playerName));
+        this.allAccountNames.add(playerName);
+        return uuid;
+    }
+
     public void deleteAccount(UUID accountID) {
         this.pointsCache.invalidate(accountID);
         this.pendingTransactions.remove(accountID);
@@ -663,14 +686,21 @@ public class DataManager extends AbstractDataManager implements Listener {
                 query = "INSERT INTO " + this.getTablePrefix() + "username_cache (uuid, username) VALUES (?, ?) ON DUPLICATE KEY UPDATE username = ?";
             }
 
-            try (PreparedStatement statement = connection.prepareStatement(query)) {
+            String deleteQuery = "DELETE FROM " + this.getTablePrefix() + "username_cache WHERE LOWER(username) = LOWER(?) AND uuid <> ?";
+            try (PreparedStatement deleteStatement = connection.prepareStatement(deleteQuery);
+                 PreparedStatement statement = connection.prepareStatement(query)) {
                 for (Map.Entry<UUID, String> entry : cachedUsernames.entrySet()) {
+                    deleteStatement.setString(1, entry.getValue());
+                    deleteStatement.setString(2, entry.getKey().toString());
+                    deleteStatement.addBatch();
+
                     statement.setString(1, entry.getKey().toString());
                     statement.setString(2, entry.getValue());
                     if (!isSqlite)
                         statement.setString(3, entry.getValue());
                     statement.addBatch();
                 }
+                deleteStatement.executeBatch();
                 statement.executeBatch();
             }
 
@@ -724,7 +754,7 @@ public class DataManager extends AbstractDataManager implements Listener {
         return value.get();
     }
 
-    private void logTransaction(Connection connection, UUID receiver, PendingTransaction transaction) throws SQLException {
+    private void logTransaction(Connection connection, String receiver, String source, PendingTransaction transaction) throws SQLException {
         if (!this.logTransactions)
             return;
 
@@ -732,12 +762,12 @@ public class DataManager extends AbstractDataManager implements Listener {
         try (PreparedStatement statement = connection.prepareStatement(query)) {
             statement.setString(1, transaction.getTransactionType().name());
             statement.setString(2, transaction.getSourceDescription());
-            if (transaction.getSource() == null) {
+            if (source == null) {
                 statement.setNull(3, Types.VARCHAR);
             } else {
-                statement.setString(3, transaction.getSource().toString());
+                statement.setString(3, source);
             }
-            statement.setString(4, receiver.toString());
+            statement.setString(4, receiver);
             statement.setInt(5, transaction.getAmount());
             statement.executeUpdate();
         }
@@ -771,6 +801,13 @@ public class DataManager extends AbstractDataManager implements Listener {
         return this.resolvePlayerName(playerId, Collections.emptyMap());
     }
 
+    private String resolveTransactionLogName(UUID accountId) {
+        if (CONSOLE_UUID.equals(accountId))
+            return "Console";
+
+        return this.resolvePlayerName(accountId);
+    }
+
     private String resolvePlayerName(UUID playerId, Map<UUID, String> preferredNames) {
         String name = preferredNames.get(playerId);
         if (name != null && !name.trim().isEmpty())
@@ -798,6 +835,10 @@ public class DataManager extends AbstractDataManager implements Listener {
             } catch (IllegalArgumentException ignored) { }
         }
 
+        return this.createAccountUUID(playerName);
+    }
+
+    private UUID createAccountUUID(String playerName) {
         return UUID.nameUUIDFromBytes(("PlayerPoints:" + playerName).getBytes(StandardCharsets.UTF_8));
     }
 
@@ -823,7 +864,8 @@ public class DataManager extends AbstractDataManager implements Listener {
                 _1_Create_Tables::new,
                 _2_Add_Table_Username_Cache::new,
                 _3_Add_Table_Transaction_Log::new,
-                _4_Store_Points_By_Player_Name::new
+                _4_Store_Points_By_Player_Name::new,
+                _5_Store_Transaction_Log_By_Player_Name::new
         );
     }
 

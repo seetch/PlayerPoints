@@ -21,19 +21,19 @@ public class GiveCommand extends BasePointsCommand {
 
     @RoseExecutable
     public void execute(CommandContext context, String target, Integer amount, String silentFlag) {
-        PointsUtils.getPlayerByName(target, player -> {
-            CommandSender sender = context.getSender();
+        CommandSender sender = context.getSender();
+        if (amount <= 0) {
+            this.localeManager.sendCommandMessage(sender, "invalid-amount");
+            return;
+        }
+
+        PointsUtils.getOrCreatePlayerByName(target, player -> {
             if (player == null) {
                 if (target.startsWith("*")) {
                     this.localeManager.sendCommandMessage(sender, "unknown-account", StringPlaceholders.of("account", target));
                 } else {
                     this.localeManager.sendCommandMessage(sender, "unknown-player", StringPlaceholders.of("player", target));
                 }
-                return;
-            }
-
-            if (amount <= 0) {
-                this.localeManager.sendCommandMessage(sender, "invalid-amount");
                 return;
             }
 
