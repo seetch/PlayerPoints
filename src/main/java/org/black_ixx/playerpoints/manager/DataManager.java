@@ -43,6 +43,7 @@ import org.black_ixx.playerpoints.database.migrations._2_Add_Table_Username_Cach
 import org.black_ixx.playerpoints.database.migrations._3_Add_Table_Transaction_Log;
 import org.black_ixx.playerpoints.database.migrations._4_Store_Points_By_Player_Name;
 import org.black_ixx.playerpoints.database.migrations._5_Store_Transaction_Log_By_Player_Name;
+import org.black_ixx.playerpoints.database.migrations._6_Merge_Case_Insensitive_Player_Names;
 import org.black_ixx.playerpoints.listeners.PointsMessageListener;
 import org.black_ixx.playerpoints.models.PendingTransaction;
 import org.black_ixx.playerpoints.models.SortedPlayer;
@@ -265,7 +266,7 @@ public class DataManager extends AbstractDataManager implements Listener {
         this.databaseConnector.connect(connection -> {
             this.syncPointAccountName(connection, playerId, playerName);
 
-            String query = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getPlayerNameColumnName() + " = ?";
+            String query = "SELECT points FROM " + this.getPointsTableName() + " WHERE LOWER(" + this.getPlayerNameColumnName() + ") = LOWER(?)";
             try (PreparedStatement statement = connection.prepareStatement(query)) {
                 statement.setString(1, playerName);
                 ResultSet result = statement.executeQuery();
@@ -345,7 +346,7 @@ public class DataManager extends AbstractDataManager implements Listener {
 
             String offsetQuery = "INSERT INTO " + this.getPointsTableName() + " (" + this.getPlayerNameColumnName() + ", " + this.getUuidColumnName() + ", points) VALUES (?, ?, ?) ";
             String setQuery = offsetQuery;
-            String getQuery = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getPlayerNameColumnName() + " = ?";
+            String getQuery = "SELECT points FROM " + this.getPointsTableName() + " WHERE LOWER(" + this.getPlayerNameColumnName() + ") = LOWER(?)";
             boolean mysql = false;
             if (this.databaseConnector instanceof SQLiteConnector) {
                 if (this.isModernSqlite) {
@@ -850,10 +851,11 @@ public class DataManager extends AbstractDataManager implements Listener {
         if (org.black_ixx.playerpoints.config.SettingKey.LEGACY_DATABASE_MODE.get())
             return;
 
-        String updateQuery = "UPDATE " + this.getPointsTableName() + " SET " + this.getUuidColumnName() + " = ? WHERE " + this.getPlayerNameColumnName() + " = ?";
+        String updateQuery = "UPDATE " + this.getPointsTableName() + " SET " + this.getUuidColumnName() + " = ?, " + this.getPlayerNameColumnName() + " = ? WHERE LOWER(" + this.getPlayerNameColumnName() + ") = LOWER(?)";
         try (PreparedStatement statement = connection.prepareStatement(updateQuery)) {
             statement.setString(1, uuid.toString());
             statement.setString(2, playerName);
+            statement.setString(3, playerName);
             statement.executeUpdate();
         }
     }
@@ -865,7 +867,8 @@ public class DataManager extends AbstractDataManager implements Listener {
                 _2_Add_Table_Username_Cache::new,
                 _3_Add_Table_Transaction_Log::new,
                 _4_Store_Points_By_Player_Name::new,
-                _5_Store_Transaction_Log_By_Player_Name::new
+                _5_Store_Transaction_Log_By_Player_Name::new,
+                _6_Merge_Case_Insensitive_Player_Names::new
         );
     }
 
